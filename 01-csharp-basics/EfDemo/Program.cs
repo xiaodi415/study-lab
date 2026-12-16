@@ -1,35 +1,16 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using Dapper;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
-/// <summary>工单实体：一个工单下有多个 SN</summary>
-class WorkOrder
-{
-    public int Id { get; set; }
-    public string OrderNo { get; set; } = "";
-    public string LineNo { get; set; } = "";
-    public DateTime CreatedAt { get; set; }
-
-    // 集合导航：一个工单 → 多个 SN
-    // EF Core 不会自动加载它，必须 Include 或手动查
-    public List<SnRecord> SnRecords { get; set; } = new();
-}
-
-/// <summary>SN 实体</summary>
-class SnRecord
-{
-    public long Id { get; set; }
-    public string SnNo { get; set; } = "";
-    public int OrderId { get; set; }          // 外键
-    public DateTime CreatedAt { get; set; }
-
-    public WorkOrder? Order { get; set; }     // 引用导航（反向）
-}
-
-/// <summary>过站记录（今天用不到，但保留在 DbContext 里）</summary>
+/// <summary>过站记录实体（今天只用到这张表）</summary>
 class StationLog
 {
     public long Id { get; set; }
@@ -39,119 +20,127 @@ class StationLog
     public DateTime CreatedAt { get; set; }
 }
 
-/// <summary>DbContext：通过构造注入 options</summary>
+/// <summary>DbContext：只保留需要用到的 DbSet</summary>
 class TraceDbContext : DbContext
 {
     public TraceDbContext(DbContextOptions<TraceDbContext> options) : base(options) { }
 
-    public DbSet<WorkOrder> WorkOrders => Set<WorkOrder>();
-    public DbSet<SnRecord> SnRecords => Set<SnRecord>();
     public DbSet<StationLog> StationLogs => Set<StationLog>();
-}
-
-/// <summary>
-/// SQL 计数器：拦截每一次查询，打印并计数。
-/// 这是今天「看见 N+1」的关键工具。
-/// </summary>
-class SqlCounter : DbCommandInterceptor
-{
-    public int Count { get; private set; }
-    public void Reset() => Count = 0;
-
-    public override InterceptionResult<DbDataReader> ReaderExecuting(
-        DbCommand command,
-        CommandEventData eventData,
-        InterceptionResult<DbDataReader> result)
-    {
-        Count++;
-        var firstLine = command.CommandText.Replace("\r", "").Replace("\n", " ").Trim();
-        Console.WriteLine($"    [SQL #{Count}] {firstLine[..Math.Min(110, firstLine.Length)]}");
-        return base.ReaderExecuting(command, eventData, result);
-    }
 }
 
 class Program
 {
-    static void Main()
+    // 1000 条测试数据的目标行数
+    const int TOTAL = 1000;
+
+    static async Task Main()
     {
-        var counter = new SqlCounter();
+        const string cs =
+            "Server=.;Database=trace_ef;Trusted_Connection=True;TrustServerCertificate=True;";
 
         var options = new DbContextOptionsBuilder<TraceDbContext>()
-            .UseSqlServer("Server=.;Database=trace_ef;Trusted_Connection=True;TrustServerCertificate=True;")
-            .AddInterceptors(counter)
+            .UseSqlServer(cs)
             .Options;
 
-        using var db = new TraceDbContext(options);
+        // 复用同一个 DbContext 和连接，避免每次测都重新建
+        await using var db = new TraceDbContext(options);
+        await using var conn = new SqlConnection(cs);
+        await conn.OpenAsync();
 
-        // ── 准备数据：10 个工单，每个 5 个 SN ──
-        db.SnRecords.RemoveRange(db.SnRecords);
-        db.WorkOrders.RemoveRange(db.WorkOrders);
-        db.SaveChanges();
+        // 预热：EF 首次查询会构建模型、编译表达式，未预热会污染第一次测量
+        await db.StationLogs.AnyAsync();
+        await conn.ExecuteScalarAsync<int>("SELECT 1");
 
-        for (int i = 1; i <= 10; i++)
+        // 每种方式开始前都清空表，保证都从 0 开始插 1000 条
+        await RunAsync("1. EF 逐条 SaveChanges", async () =>
         {
-            var order = new WorkOrder
+            var batch = MakeRows();
+            foreach (var r in batch)
             {
-                OrderNo = $"WO{i:D4}",
-                LineNo = "LINE-1",
-                CreatedAt = DateTime.Now
-            };
-            for (int j = 1; j <= 5; j++)
-            {
-                order.SnRecords.Add(new SnRecord
-                {
-                    SnNo = $"SN{i:D4}{j:D3}",
-                    CreatedAt = DateTime.Now
-                });
+                db.StationLogs.Add(r);
+                await db.SaveChangesAsync();        // 每条一次 SaveChanges = 一次事务
             }
-            db.WorkOrders.Add(order);
-        }
-        db.SaveChanges();
+        }, db, conn);
 
-        // ── 演示 1：N+1（错误写法） ──
-        Console.WriteLine("\n=== 1. N+1：查工单，循环里再查 SN ===");
-        counter.Reset();
-
-        var orders = db.WorkOrders.ToList();              // 第 1 次 SQL
-        foreach (var o in orders)
+        await RunAsync("2. EF AddRange + SaveChanges", async () =>
         {
-            var sns = db.SnRecords                          // 每个工单再查一次 → N 次
-                .Where(s => s.OrderId == o.Id)
-                .ToList();
-            Console.WriteLine($"  {o.OrderNo} → {sns.Count} 个 SN");
-        }
-        Console.WriteLine($"  >>> 共执行 {counter.Count} 次 SQL");
+            var batch = MakeRows();
+            db.StationLogs.AddRange(batch);
+            await db.SaveChangesAsync();            // EF 自动分批（默认每批 ~42 条）
+        }, db, conn);
 
-        // ── 演示 2：Include（一次 JOIN 全部查出来） ──
-        Console.WriteLine("\n=== 2. Include：一次 SQL 查工单 + SN ===");
-        counter.Reset();
+        await RunAsync("3. Dapper 逐条 Execute（无事务）", async () =>
+        {
+            var batch = MakeRows();
+            foreach (var r in batch)
+            {
+                await conn.ExecuteAsync(
+                    InsertSql, r);                  // 每条自动提交 = 一次事务
+            }
+        }, db, conn);
 
-        var orders2 = db.WorkOrders
-            .Include(o => o.SnRecords)
-            .ToList();
+        await RunAsync("4. Dapper 逐条 + 显式事务", async () =>
+        {
+            var batch = MakeRows();
+            await using var tx = await conn.BeginTransactionAsync();
+            foreach (var r in batch)
+            {
+                await conn.ExecuteAsync(InsertSql, r, tx);   // 复用同一事务
+            }
+            await tx.CommitAsync();                 // 只有最后提交一次
+        }, db, conn);
 
-        foreach (var o in orders2)
-            Console.WriteLine($"  {o.OrderNo} → {o.SnRecords.Count} 个 SN");
-        Console.WriteLine($"  >>> 共执行 {counter.Count} 次 SQL");
+        await RunAsync("5. Dapper 批量 VALUES（每批 500）", async () =>
+        {
+            var batch = MakeRows();
+            foreach (var chunk in batch.Chunk(500))
+            {
+                // 拼多行 VALUES：INSERT ... VALUES (...), (...), (...)
+                var sb = new StringBuilder();
+                var p = new DynamicParameters();
+                int idx = 0;
+                foreach (var r in chunk)
+                {
+                    if (idx > 0) sb.Append(',');
+                    sb.Append($"(@SnNo{idx}, @Station{idx}, @Pass{idx}, @CreatedAt{idx})");
+                    p.Add($"SnNo{idx}", r.SnNo);
+                    p.Add($"Station{idx}", r.Station);
+                    p.Add($"Pass{idx}", r.Pass);
+                    p.Add($"CreatedAt{idx}", r.CreatedAt);
+                    idx++;
+                }
+                // 500 行 × 4 参数 = 2000 个参数，低于 SQL Server 2100 上限
+                var sql = "INSERT INTO dbo.StationLogs (SnNo, Station, Pass, CreatedAt) VALUES " + sb;
+                await conn.ExecuteAsync(sql, p);
+            }
+        }, db, conn);
+    }
 
-        // ── 演示 3：投影（只查需要的列） ──
-        Console.WriteLine("\n=== 3. 投影 Select：只查工单号和 SN 数量 ===");
-        counter.Reset();
+    const string InsertSql =
+        "INSERT INTO dbo.StationLogs (SnNo, Station, Pass, CreatedAt) " +
+        "VALUES (@SnNo, @Station, @Pass, @CreatedAt)";
 
-        var summary = db.WorkOrders
-            .Select(o => new { o.OrderNo, Count = o.SnRecords.Count })
-            .ToList();
+    /// <summary>生成 1000 条测试数据（每次都是新对象，避免 EF 跟踪冲突）</summary>
+    static List<StationLog> MakeRows()
+        => Enumerable.Range(1, TOTAL).Select(i => new StationLog
+        {
+            SnNo = $"SN{i:D6}",
+            Station = $"OP{(i % 10) + 1:D2}",
+            Pass = i % 100 != 0,
+            CreatedAt = DateTime.Now
+        }).ToList();
 
-        foreach (var x in summary)
-            Console.WriteLine($"  {x.OrderNo} → {x.Count} 个 SN");
-        Console.WriteLine($"  >>> 共执行 {counter.Count} 次 SQL");
+    /// <summary>清空表 → 计时 → 行为</summary>
+    static async Task RunAsync(string name, Func<Task> action, TraceDbContext db, SqlConnection conn)
+    {
+        db.ChangeTracker.Clear();                   // 清掉上一轮跟踪的实体，避免内存和状态干扰
+        await conn.ExecuteAsync("TRUNCATE TABLE dbo.StationLogs");
 
-        // ── 演示 4：延迟加载默认关闭（验证一下） ──
-        Console.WriteLine("\n=== 4. 不 Include，直接访问导航属性 ===");
-        counter.Reset();
+        var sw = Stopwatch.StartNew();
+        await action();
+        sw.Stop();
 
-        var orders3 = db.WorkOrders.ToList();     // 只查工单
-        Console.WriteLine($"  orders3[0].SnRecords.Count = {orders3[0].SnRecords.Count}");
-        Console.WriteLine("  ↑ 是 0，不是 5 —— EF Core 默认不懒加载");
+        var count = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.StationLogs");
+        Console.WriteLine($"  {name,-32} {sw.ElapsedMilliseconds,7} ms   行数 {count}");
     }
 }
