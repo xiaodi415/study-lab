@@ -3,29 +3,36 @@
 /// <summary>
 /// 一台设备的会话：
 /// Disconnected → Connecting → Connected
-/// 失败进入 Error，等待退避后回到 Connecting。
+/// 连续心跳失败达到阈值后进入 Error，等待退避后重连。
 /// </summary>
 public sealed class DeviceSession
 {
     private readonly IDevice _device;
     private readonly TimeSpan _pollInterval;
-    private readonly int[] _backoffSeconds;   // 退避序列：1/2/4/8 秒
+    private readonly int[] _backoffSeconds;
+    private readonly int _failureThreshold;
     private readonly object _gate = new();
 
     private DeviceState _state = DeviceState.Disconnected;
     private int _backoffIndex;
+    private int _consecutiveFailures;
 
     public DeviceSession(
         IDevice device,
         TimeSpan? pollInterval = null,
-        int[]? backoffSeconds = null)
+        int[]? backoffSeconds = null,
+        int failureThreshold = 3)
     {
         _device = device;
         _pollInterval = pollInterval ?? TimeSpan.FromSeconds(1);
         _backoffSeconds = backoffSeconds ?? new[] { 1, 2, 4, 8 };
+        _failureThreshold = failureThreshold;
 
         if (_backoffSeconds.Length == 0)
             throw new ArgumentException("退避序列不能为空", nameof(backoffSeconds));
+
+        if (failureThreshold <= 0)
+            throw new ArgumentException("失败阈值必须大于 0", nameof(failureThreshold));
     }
 
     public string DeviceName => _device.Name;
@@ -35,17 +42,24 @@ public sealed class DeviceSession
         get { lock (_gate) return _state; }
     }
 
-    /// <summary>状态变化时触发；订阅者异常不会中断状态机</summary>
+    /// <summary>当前连续心跳失败次数</summary>
+    public int ConsecutiveFailures => Volatile.Read(ref _consecutiveFailures);
+
+    public int FailureThreshold => _failureThreshold;
+
+    /// <summary>状态变化时触发</summary>
     public event EventHandler<DeviceStateChangedEventArgs>? StateChanged;
 
-    /// <summary>一直运行，直到 ct 被取消</summary>
+    /// <summary>心跳失败或恢复时触发；正常成功不触发，避免刷屏</summary>
+    public event EventHandler<HeartbeatEventArgs>? HeartbeatChecked;
+
     public async Task RunAsync(CancellationToken ct)
     {
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                // ① 当前未连接：先连上
+                // ① 未连接：先连接
                 if (State != DeviceState.Connected)
                 {
                     SetState(DeviceState.Connecting);
@@ -53,12 +67,13 @@ public sealed class DeviceSession
                     try
                     {
                         await _device.ConnectAsync(ct);
+                        Interlocked.Exchange(ref _consecutiveFailures, 0);
                         SetState(DeviceState.Connected);
-                        _backoffIndex = 0;   // 连上了，退避重置回 1 秒
+                        _backoffIndex = 0;   // 连上了，退避重置为 1s
                     }
                     catch (OperationCanceledException)
                     {
-                        throw;               // 交给外层 catch 正常退出
+                        throw;
                     }
                     catch (Exception ex)
                     {
@@ -70,10 +85,16 @@ public sealed class DeviceSession
                     }
                 }
 
-                // ② 已连接：读一次，验证链路还活着
+                // ② 已连接：读一次当作心跳
                 try
                 {
                     await _device.ReadAsync(ct);
+
+                    // 之前有失败、这次成功 → 说明恢复了，清零并记一条日志
+                    int previous = Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    if (previous > 0)
+                        RaiseHeartbeat(success: true, failures: 0, error: null);
+
                     await Task.Delay(_pollInterval, ct);
                 }
                 catch (OperationCanceledException)
@@ -82,16 +103,33 @@ public sealed class DeviceSession
                 }
                 catch (Exception ex)
                 {
+                    // 心跳失败：先累加，不到阈值不判离线
+                    int failures = Interlocked.Increment(ref _consecutiveFailures);
+                    RaiseHeartbeat(success: false, failures, ex.Message);
+
+                    if (failures < _failureThreshold)
+                    {
+                        // 仍在线，等下一个心跳周期再试
+                        await Task.Delay(_pollInterval, ct);
+                        continue;
+                    }
+
+                    // 达到阈值：判定离线
                     int delaySeconds = NextBackoffSeconds();
-                    SetState(DeviceState.Error, ex.Message, delaySeconds);
+                    SetState(
+                        DeviceState.Error,
+                        $"连续 {failures} 次心跳失败，判定离线：{ex.Message}",
+                        delaySeconds);
+
                     await DisconnectSafeAsync();
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
                     await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // 正常停止，不当作错误
+            // 正常停止
         }
         finally
         {
@@ -100,7 +138,6 @@ public sealed class DeviceSession
         }
     }
 
-    /// <summary>取下一个退避秒数；到末尾后保持最后一个值</summary>
     private int NextBackoffSeconds()
     {
         int index = Math.Min(_backoffIndex, _backoffSeconds.Length - 1);
@@ -108,14 +145,12 @@ public sealed class DeviceSession
         return _backoffSeconds[index];
     }
 
-    /// <summary>断开时忽略异常，避免影响状态机</summary>
     private async Task DisconnectSafeAsync()
     {
         try { await _device.DisconnectAsync(); }
-        catch { /* 断开失败不打断状态机 */ }
+        catch { /* 忽略 */ }
     }
 
-    /// <summary>改状态并通知订阅者；同一状态不重复触发</summary>
     private void SetState(DeviceState next, string? error = null, int retryDelaySeconds = 0)
     {
         DeviceState old;
@@ -133,17 +168,25 @@ public sealed class DeviceSession
         var handler = StateChanged;
         if (handler is null) return;
 
-        // 逐个调用，防止某个订阅者抛异常把状态机弄死
         foreach (var d in handler.GetInvocationList())
         {
-            try
-            {
-                ((EventHandler<DeviceStateChangedEventArgs>)d)(this, args);
-            }
-            catch
-            {
-                // 忽略订阅者异常
-            }
+            try { ((EventHandler<DeviceStateChangedEventArgs>)d)(this, args); }
+            catch { /* 订阅者异常不能打断状态机 */ }
+        }
+    }
+
+    private void RaiseHeartbeat(bool success, int failures, string? error)
+    {
+        var handler = HeartbeatChecked;
+        if (handler is null) return;
+
+        var args = new HeartbeatEventArgs(
+            DeviceName, success, failures, _failureThreshold, error, DateTime.Now);
+
+        foreach (var d in handler.GetInvocationList())
+        {
+            try { ((EventHandler<HeartbeatEventArgs>)d)(this, args); }
+            catch { /* 忽略 */ }
         }
     }
 }
